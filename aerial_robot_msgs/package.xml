@@ -18,5 +18,11 @@
   <run_depend>std_msgs</run_depend>
   <run_depend>geometry_msgs</run_depend>
   <run_depend>message_runtime</run_depend>
+  <run_depend>rospy</run_depend>
+  <run_depend>rostopic</run_depend>
+  <run_depend>python3-yaml</run_depend>
+
+  <test_depend>spinal</test_depend>
+  <test_depend>python3-nose</test_depend>
 
 </package>

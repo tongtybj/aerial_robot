@@ -1,4 +1,4 @@
-#gain: only roll, pitch, yaw_d (throttle and yaw pi is calculated in PC side)
+
 
 # roll
 int16 roll_p

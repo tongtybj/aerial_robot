@@ -29,8 +29,22 @@ generate_messages(DEPENDENCIES std_msgs geometry_msgs)
 
 ## Declare a catkin package
 catkin_package(
+  INCLUDE_DIRS include
   CATKIN_DEPENDS std_msgs geometry_msgs message_runtime
 )
 
+if(CATKIN_ENABLE_TESTING)
+  find_package(spinal REQUIRED)
+  catkin_add_gtest(float16_test test/float16_test.cpp)
+  if(TARGET float16_test)
+    target_include_directories(float16_test PRIVATE include ${spinal_INCLUDE_DIRS})
+  endif()
+endif()
 
+catkin_install_python(PROGRAMS scripts/fp16_echo.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
 
+install(DIRECTORY include/${PROJECT_NAME}/
+  DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
+)
