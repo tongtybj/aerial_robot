@@ -24,8 +24,8 @@ class GazeboControlBridge:
         try:
             controller_loader = rospy.ServiceProxy(controller_manager_name, LoadController)
             controller_loader.wait_for_service(timeout=shutdown_timeout)
-        except rospy.ServiceException, e:
-            print "Service call failed: %s"%e
+        except rospy.ServiceException as e:
+            print("Service call failed: %s"%e)
 
         if not rospy.has_param("actuator_controller"):
             rospy.logerr("you have to define the actuator controller (e.g. joint)")
@@ -69,7 +69,7 @@ class GazeboControlBridge:
             init_values[group_name] = subgroup_init_values
             self.actuator_command_pubs[group_name] = actuator_command_pubs
 
-            # setup the control subcriber
+            # setup the control subscriber
             group_ctrl_topic_name = rospy.get_param("actuator_controller/" + group_name + "/ctrl_topic_name", group_name + "_ctrl")
             self.joint_ctrl_sub_ = rospy.Subscriber(group_ctrl_topic_name, JointState, self.actuatorSubGroupCtrlCallback, group_name)
 
@@ -84,8 +84,8 @@ class GazeboControlBridge:
                 rospy.loginfo("start controllers")
             else:
                 rospy.logerr("can not start controller")
-        except rospy.ServiceException, e:
-            print "Service call failed: %s"%e
+        except rospy.ServiceException as e:
+            print("Service call failed: %s"%e)
 
         # send init pose
         time.sleep(1)

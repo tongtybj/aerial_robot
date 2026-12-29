@@ -1,4 +1,6 @@
 #include <dragon/control/lqi_gimbal_control.h>
+#include <aerial_robot_msgs/float16.h>
+#include <cmath>
 
 using namespace aerial_robot_model;
 using namespace aerial_robot_control;
@@ -31,20 +33,18 @@ void DragonLQIGimbalController::initialize(ros::NodeHandle nh, ros::NodeHandle n
 
   /* initialize the gimbal target angles */
   target_gimbal_angles_.resize(motor_num_ * 2, 0);
-  /* additional vectoring force for grasping */
-  extra_vectoring_force_ = Eigen::VectorXd::Zero(3 * motor_num_);
 
   gimbal_control_pub_ = nh_.advertise<sensor_msgs::JointState>("gimbals_ctrl", 1);
-  gimbal_target_force_pub_ = nh_.advertise<std_msgs::Float32MultiArray>("debug/gimbals_target_force", 1);
+  gimbal_target_force_pub_ = nh_.advertise<aerial_robot_msgs::ForceList>("debug/gimbals_target_force", 1);
 
   att_control_feedback_state_sub_ = nh_.subscribe("rpy/feedback_state", 1, &DragonLQIGimbalController::attControlFeedbackStateCallback, this);
-  extra_vectoring_force_sub_ = nh_.subscribe("extra_vectoring_force", 1, &DragonLQIGimbalController::extraVectoringForceCallback, this);
 
-  std::string service_name;
-  nh_.param("apply_external_wrench", service_name, std::string("apply_external_wrench"));
-  add_external_wrench_service_ = nh_.advertiseService(service_name, &DragonLQIGimbalController::addExternalWrenchCallback, this);
-  nh_.param("clear_external_wrench", service_name, std::string("clear_external_wrench"));
-  clear_external_wrench_service_ = nh_.advertiseService(service_name, &DragonLQIGimbalController::clearExternalWrenchCallback, this);
+  add_external_wrench_sub_ = nh_.subscribe(std::string("apply_external_wrench"), 1, &DragonLQIGimbalController::addExternalWrenchCallback, this);
+  clear_external_wrench_sub_ = nh_.subscribe(std::string("clear_external_wrench"), 1, &DragonLQIGimbalController::clearExternalWrenchCallback, this);
+
+  extra_vectoring_force_sub_ = nh_.subscribe("extra_vectoring_force", 1, &DragonLQIGimbalController::extraVectoringForceCallback, this);
+  extra_vectoring_forces_.resize(0);
+
 
   //message
   pid_msg_.yaw.total.resize(1);
@@ -62,9 +62,21 @@ void DragonLQIGimbalController::attControlFeedbackStateCallback(const spinal::Ro
   /* reproduce the control term about attitude in spinal based on LQI, instead of the roll/pitch control from pose linear controller  */
   /* -- only consider the P term and I term, since D term (angular velocity from gyro) in current Dragon platform is too noisy -- */
 
+  const float roll_p = aerial_robot_msgs::float16ToFloat32(msg->roll_p);
+  const float roll_i = aerial_robot_msgs::float16ToFloat32(msg->roll_i);
+  const float pitch_p = aerial_robot_msgs::float16ToFloat32(msg->pitch_p);
+  const float pitch_i = aerial_robot_msgs::float16ToFloat32(msg->pitch_i);
+  if (!std::isfinite(roll_p) || !std::isfinite(roll_i) ||
+      !std::isfinite(pitch_p) || !std::isfinite(pitch_i))
+    {
+      ROS_ERROR_THROTTLE(1.0, "Cannot update LQI attitude terms: non-finite FP16 feedback");
+      return;
+    }
+
   for(int i = 0; i < motor_num_; i++)
     {
-      lqi_att_terms_.at(i) = -roll_gains_.at(i)[0] * (msg->roll_p / 1000.0) + roll_gains_.at(i)[1] * (msg->roll_i / 1000.0) + (-pitch_gains_.at(i)[0]) * (msg->pitch_p / 1000.0) + pitch_gains_.at(i)[1] * (msg->pitch_i / 1000.0);
+      lqi_att_terms_.at(i) = -roll_gains_.at(i)[0] * roll_p + roll_gains_.at(i)[1] * roll_i +
+        (-pitch_gains_.at(i)[0]) * pitch_p + pitch_gains_.at(i)[1] * pitch_i;
     }
 }
 
@@ -73,6 +85,8 @@ bool DragonLQIGimbalController::update()
   if(gimbal_vectoring_check_flag_) return false;
 
   HydrusLQIController::update();
+
+  return true;
 }
 
 
@@ -209,11 +223,11 @@ void DragonLQIGimbalController::gimbalControl()
   pid_msg_.roll.total.at(0) = target_ang_acc_x;
   pid_msg_.pitch.total.at(0) = target_ang_acc_y;
 
-  std_msgs::Float32MultiArray target_force_msg;
+  aerial_robot_msgs::ForceList target_force_msg;
   for(int i = 0; i < motor_num_; i++)
     {
-      target_force_msg.data.push_back(f_xy(2 * i));
-      target_force_msg.data.push_back(f_xy(2 * i + 1));
+      geometry_msgs::Vector3 f; f.x = f_xy(2 * i); f.y = f_xy(2 * i + 1);
+      target_force_msg.forces.push_back(f);
     }
   gimbal_target_force_pub_.publish(target_force_msg);
 
@@ -223,11 +237,11 @@ void DragonLQIGimbalController::gimbalControl()
       std::cout << "gimbal force for horizontal control:"  << std::endl << f_xy << std::endl;
     }
 
-  /* external wrench compensation */
-  if(boost::dynamic_pointer_cast<aerial_robot_navigation::DragonNavigator>(navigator_)->getLandingFlag())
+  /* clear external wrench compensation */
+  if(navigator_->getNaviState() != aerial_robot_navigation::HOVER_STATE || navigator_->getForceLandingFlag())
     {
       dragon_robot_model_->resetExternalStaticWrench(); // clear the external wrench
-      extra_vectoring_force_.setZero(); // clear the extra vectoring force
+      extra_vectoring_forces_.resize(0); // clear the extra vectoring force
     }
 
   Eigen::MatrixXd cog_rot_inv = aerial_robot_model::kdlToEigen(KDL::Rotation::RPY(rpy_.x(), rpy_.y(), rpy_.z()).Inverse());
@@ -249,10 +263,13 @@ void DragonLQIGimbalController::gimbalControl()
   for(int i = 0; i < motor_num_; i++)
     {
       /* vectoring force */
-      tf::Vector3 f_i(f_xy(2 * i) + wrench_comp_thrust(3 * i) + extra_vectoring_force_(3 * i),
-                      f_xy(2 * i + 1) + wrench_comp_thrust(3 * i + 1) + extra_vectoring_force_(3 * i + 1),
-                      z_control_terms.at(i) + lqi_att_terms_.at(i) + wrench_comp_thrust(3 * i + 2) + extra_vectoring_force_(3 * i + 2));
+      tf::Vector3 f_i(f_xy(2 * i) + wrench_comp_thrust(3 * i), f_xy(2 * i + 1) + wrench_comp_thrust(3 * i + 1),
+                      z_control_terms.at(i) + lqi_att_terms_.at(i) + wrench_comp_thrust(3 * i + 2));
 
+      /* extra vectoring part */
+      tf::Vector3 f_ex(0,0,0);
+      if (extra_vectoring_forces_.size() == motor_num_) tf::vectorEigenToTF(extra_vectoring_forces_.at(i), f_ex);
+      f_i += f_ex;
 
       /* calculate ||f||, but omit pitch and roll term, which will be added in spinal */
       target_base_thrust_.at(i) = (f_i - tf::Vector3(0, 0, lqi_att_terms_.at(i))).length();
@@ -300,37 +317,36 @@ void DragonLQIGimbalController::sendCmd()
 }
 
 /* external wrench */
-bool DragonLQIGimbalController::addExternalWrenchCallback(gazebo_msgs::ApplyBodyWrench::Request& req, gazebo_msgs::ApplyBodyWrench::Response& res)
+void DragonLQIGimbalController::addExternalWrenchCallback(const aerial_robot_msgs::ApplyWrench::ConstPtr& msg)
 {
-  if(dragon_robot_model_->addExternalStaticWrench(req.body_name, req.reference_frame, req.reference_point, req.wrench))
-    res.success  = true;
-  else
-    res.success  = false;
-
-  return true;
+  dragon_robot_model_->addExternalStaticWrench(msg->name, msg->reference_frame, msg->reference_point, msg->wrench);
 }
 
-bool DragonLQIGimbalController::clearExternalWrenchCallback(gazebo_msgs::BodyRequest::Request& req, gazebo_msgs::BodyRequest::Response& res)
+void DragonLQIGimbalController::clearExternalWrenchCallback(const std_msgs::String::ConstPtr& msg)
 {
-  dragon_robot_model_->removeExternalStaticWrench(req.body_name);
-  return true;
+  dragon_robot_model_->removeExternalStaticWrench(msg->data);
 }
 
 /* extra vectoring force  */
-void DragonLQIGimbalController::extraVectoringForceCallback(const std_msgs::Float32MultiArrayConstPtr& msg)
+void DragonLQIGimbalController::extraVectoringForceCallback(const aerial_robot_msgs::ForceListConstPtr& msg)
 {
-  if(navigator_->getNaviState() != aerial_robot_navigation::HOVER_STATE || navigator_->getForceLandingFlag() || boost::dynamic_pointer_cast<aerial_robot_navigation::DragonNavigator>(navigator_)->getLandingFlag()) return;
+  if(navigator_->getNaviState() != aerial_robot_navigation::HOVER_STATE || navigator_->getForceLandingFlag()) return;
 
-  if(extra_vectoring_force_.size() != msg->data.size())
+  if(msg->forces.size() == 0)
     {
-      ROS_ERROR_STREAM("gimbal control: can not assign the extra vectroing force, the size is wrong: " << msg->data.size() << "; reset");
-      extra_vectoring_force_.setZero();
-      return;
+      ROS_INFO_STREAM("gimbal control: clear extra vectoring forces");
+      extra_vectoring_forces_.resize(0);
     }
-
-  extra_vectoring_force_ = (Eigen::Map<const Eigen::VectorXf>(msg->data.data(), msg->data.size())).cast<double>();
-
-  ROS_INFO_STREAM("add extra vectoring force is: \n" << extra_vectoring_force_.transpose());
+  else if(msg->forces.size() != motor_num_)
+    {
+      ROS_WARN_STREAM("gimbal control: can not assign the extra vectroing force, the size is wrong");
+    }
+  else
+    {
+      extra_vectoring_forces_.resize(motor_num_, Eigen::Vector3d::Zero());
+      for (int i = 0; i < motor_num_; i++)
+        tf::vectorMsgToEigen(msg->forces.at(i), extra_vectoring_forces_.at(i));
+    }
 }
 
 void DragonLQIGimbalController::rosParamInit()
