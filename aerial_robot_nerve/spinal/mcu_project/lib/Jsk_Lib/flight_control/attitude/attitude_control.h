@@ -152,6 +152,13 @@ private:
   ros::Publisher esc_telem_pub_;
   spinal::ESCTelemetryArray esc_telem_msg_;
 
+  /* test of the FP16 encoder: float32 values from ROS are published back as FP16 */
+  ros::Publisher fp16_test_pub_;
+  ros::Subscriber<std_msgs::Float32MultiArray, AttitudeController> fp16_test_sub_;
+  spinal::RollPitchYawTerms fp16_test_msg_;
+  spinal::RollPitchYawTerm fp16_test_terms_[MAX_MOTOR_NUMBER];
+  void fp16TestCallback(const std_msgs::Float32MultiArray& msg);
+
   void setAttitudeControlCallback(const std_srvs::SetBool::Request& req, std_srvs::SetBool::Response& res)
   {
     att_control_flag_ = req.data;

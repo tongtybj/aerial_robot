@@ -12,6 +12,7 @@
 #include "flight_control/attitude/attitude_control.h"
 #include "util/float16.h"
 #include <cmath>
+#include <cstring>
 
 #ifdef SIMULATION
 #include <sensor_msgs/JointState.h>
@@ -55,7 +56,9 @@ AttitudeController::AttitudeController():
   torque_allocation_matrix_inv_sub_("torque_allocation_matrix_inv", &AttitudeController::torqueAllocationMatrixInvCallback, this),
   offset_rot_sub_("desire_coordinate", &AttitudeController::offsetRotCallback, this ),
   att_control_srv_("set_attitude_control", &AttitudeController::setAttitudeControlCallback, this),
-  esc_telem_pub_("esc_telem", &esc_telem_msg_)
+  esc_telem_pub_("esc_telem", &esc_telem_msg_),
+  fp16_test_pub_("fp16_test/output", &fp16_test_msg_),
+  fp16_test_sub_("fp16_test/input", &AttitudeController::fp16TestCallback, this)
 {
 }
 
@@ -114,8 +117,10 @@ void AttitudeController::init(TIM_HandleTypeDef* htim1, TIM_HandleTypeDef* htim2
   nh_->advertise(control_term_pub_);
   nh_->advertise(control_feedback_state_pub_);
   nh_->advertise(esc_telem_pub_);
+  nh_->advertise(fp16_test_pub_);
 
   nh_->subscribe(four_axis_cmd_sub_);
+  nh_->subscribe(fp16_test_sub_);
   nh_->subscribe(pwm_info_sub_);
   nh_->subscribe(rpy_gain_sub_);
   nh_->subscribe(pwm_test_sub_);
@@ -582,6 +587,62 @@ void AttitudeController::pwmInfoCallback( const spinal::PwmInfo &info_msg)
 #endif
 }
 
+namespace
+{
+  /* append the text of printf("%.9g"): newlib-nano cannot format floats, and printf overflows the stack of rosSpinTask.
+     identical to printf for every value decoded from FP16; the last digit may differ for a few other float values */
+  char* appendFloat(char* out, float value)
+  {
+    if (std::signbit(value)) *out++ = '-';
+    const double magnitude = std::fabs(static_cast<double>(value));
+    const char* special = std::isnan(value) ? "nan" : std::isinf(value) ? "inf" : magnitude == 0 ? "0" : nullptr;
+    if (special)
+      {
+        while (*special) *out++ = *special++;
+        return out;
+      }
+
+    /* nine significant digits as an integer, rounded half to even */
+    double scale = 1e8;
+    int exponent = 0;
+    while (magnitude * scale >= 1e9) { scale /= 10; ++exponent; }
+    while (magnitude * scale < 1e8) { scale *= 10; --exponent; }
+    const double scaled = magnitude * scale;
+    uint32_t digits = static_cast<uint32_t>(scaled);
+    const double rest = scaled - digits;
+    if (rest > 0.5 || (rest == 0.5 && (digits & 1))) ++digits;
+    if (digits == 1000000000) { digits /= 10; ++exponent; }
+
+    char text[9];
+    for (int i = 8; i >= 0; --i, digits /= 10) text[i] = '0' + digits % 10;
+    int count = 9;
+    while (count > 1 && text[count - 1] == '0') --count;
+
+    if (exponent < -4 || exponent >= 9)
+      {
+        *out++ = text[0];
+        if (count > 1) *out++ = '.';
+        for (int i = 1; i < count; ++i) *out++ = text[i];
+        *out++ = 'e';
+        *out++ = exponent < 0 ? '-' : '+';
+        const int abs_exponent = exponent < 0 ? -exponent : exponent;
+        *out++ = '0' + abs_exponent / 10;
+        *out++ = '0' + abs_exponent % 10;
+      }
+    else
+      {
+        const int first = exponent < 0 ? exponent : 0;
+        const int last = count > exponent + 1 ? count : exponent + 1;
+        for (int i = first; i < last; ++i)
+          {
+            *out++ = i < 0 ? '0' : text[i];
+            if (i == exponent && i + 1 < last) *out++ = '.';
+          }
+      }
+    return out;
+  }
+}
+
 void AttitudeController::rpyGainCallback( const spinal::RollPitchYawTerms &gain_msg)
 {
   if(motor_number_ == 0) return; //not be activated
@@ -665,7 +726,72 @@ void AttitudeController::rpyGainCallback( const spinal::RollPitchYawTerms &gain_
   /* mutex to protect the completion of following update  */
   if(mutex_ != NULL) osMutexRelease(*mutex_);
 #endif
+
+  /* report received FP16 and decoded FP32 as bit patterns for exact comparison with the sender, and as values.
+     printf and a local buffer overflow the 1 kB stack of rosSpinTask, so format by hand into static storage */
+  static char log[256];
+  auto append = [](char* out, const char* text)
+    {
+      while (*text) *out++ = *text++;
+      return out;
+    };
+  auto append_hex = [](char* out, uint32_t value, int digits)
+    {
+      *out++ = ' ';
+      for (int shift = 4 * (digits - 1); shift >= 0; shift -= 4) *out++ = "0123456789ABCDEF"[(value >> shift) & 0xf];
+      return out;
+    };
+  for (unsigned int i = 0; i < gain_count; ++i)
+    {
+      const auto& source = gain_msg.motors[i];
+      const int16_t received[] = {source.roll_p, source.roll_i, source.roll_d, source.pitch_p,
+                                  source.pitch_i, source.pitch_d, source.yaw_d};
+      const float decoded[] = {gains[i].roll_p, gains[i].roll_i, gains[i].roll_d, gains[i].pitch_p,
+                               gains[i].pitch_i, gains[i].pitch_d, gains[i].yaw_d};
+      char* out = append(log, "rpy_gain RX motor[");
+      if (i >= 10) *out++ = '0' + i / 10 % 10;
+      *out++ = '0' + i % 10;
+      out = append(out, "] fp16:");
+      for (int16_t value : received) out = append_hex(out, static_cast<uint16_t>(value), 4);
+      out = append(out, " fp32:");
+      for (float value : decoded)
+        {
+          uint32_t bits;
+          std::memcpy(&bits, &value, sizeof(bits));
+          out = append_hex(out, bits, 8);
+        }
+      out = append(out, " value:");
+      for (float value : decoded)
+        {
+          *out++ = ' ';
+          out = appendFloat(out, value);
+        }
+      *out = '\0';
+#ifdef SIMULATION
+      ROS_INFO("%s", log);
+#else
+      nh_->loginfo(log);
+#endif
+    }
 }
+
+#ifndef SIMULATION
+void AttitudeController::fp16TestCallback(const std_msgs::Float32MultiArray& msg)
+{
+  /* the encoder and the message type are those of rpy/pid, which only carries values during the control */
+  static int16_t spinal::RollPitchYawTerm::* const fields[] =
+    {&spinal::RollPitchYawTerm::roll_p, &spinal::RollPitchYawTerm::roll_i, &spinal::RollPitchYawTerm::roll_d,
+     &spinal::RollPitchYawTerm::pitch_p, &spinal::RollPitchYawTerm::pitch_i, &spinal::RollPitchYawTerm::pitch_d,
+     &spinal::RollPitchYawTerm::yaw_d};
+  const uint32_t capacity = 7 * MAX_MOTOR_NUMBER;
+  const uint32_t count = msg.data_length < capacity ? msg.data_length : capacity;
+  fp16_test_msg_.motors = fp16_test_terms_;
+  fp16_test_msg_.motors_length = (count + 6) / 7;
+  for (uint32_t i = 0; i < 7 * fp16_test_msg_.motors_length; ++i)
+    fp16_test_terms_[i / 7].*fields[i % 7] = i < count ? Float32ToFloat16(msg.data[i]) : 0;
+  fp16_test_pub_.publish(&fp16_test_msg_);
+}
+#endif
 
 void AttitudeController::torqueAllocationMatrixInvCallback(const spinal::TorqueAllocationMatrixInv& msg)
 {
