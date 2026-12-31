@@ -52,21 +52,9 @@ const int SPIN_UNAVAILABLE = -3;
     typedef NodeHandle_<STM32Hardware, MAX_SUBSCRIBERS, MAX_PUBLISHERS, INPUT_SIZE, OUTPUT_SIZE> parent;
 
 #if SUPPORT_RTOS
-#if configUSE_RECURSIVE_MUTEXES != 1
-#error "configUSE_RECURSIVE_MUTEXES must be 1 in FreeRTOSConfig.h: publish() is guarded by a recursive mutex"
-#endif
-    /* guards message_out, which is shared by all tasks that publish;
-       separate from the TX queue mutex of STM32Hardware */
-    osMutexId publication_mutex_ = nullptr;
-
-    void initPublicationMutex()
-    {
-      if (publication_mutex_ == nullptr)
-        {
-          osMutexDef(rosPublication);
-          publication_mutex_ = osRecursiveMutexCreate(osMutex(rosPublication));
-        }
-    }
+    /* the task which holds the TX mutex inside publish(): used to detect the re-entrant
+       call from the parent, which publishes a log when the message is too large */
+    osThreadId publishing_task_ = nullptr;
 #endif
 
   public:
@@ -82,7 +70,6 @@ const int SPIN_UNAVAILABLE = -3;
                   osSemaphoreId* semaphore){
       parent::initNode();
       parent::hardware_.init(port, mutex, semaphore);
-      initPublicationMutex();
     };
 #endif
 
@@ -92,28 +79,40 @@ const int SPIN_UNAVAILABLE = -3;
     {
       parent::initNode();
       parent::hardware_.init(dst_addr, src_port, dst_port);
-#if SUPPORT_RTOS
-      initPublicationMutex();
-#endif
     }
 #endif
 
     /* Every publication (topics, negotiation, log, time sync) goes through here.
-     * Lock from serialization into message_out until it is copied to the TX queue,
-     * so that a task of higher priority cannot overwrite a message being built.
+     * Hold the TX mutex from serialization into message_out until it is copied to the TX queue,
+     * so that another task cannot overwrite a message being built.
      */
     int publish(int id, const Msg* msg) override
     {
 #if SUPPORT_RTOS
-      /* mutex cannot be taken in interrupt, nor before initNode */
-      if (__get_IPSR() != 0 || publication_mutex_ == nullptr)
-        return -1;
-      if (osRecursiveMutexWait(publication_mutex_, osWaitForever) != osOK)
+      osMutexId* mutex = parent::hardware_.getTxMutex();
+
+      /* no lock if the mutex is not available, or before the scheduler starts
+         (single context, and no FreeRTOS API may be called) */
+      if (mutex == NULL || *mutex == NULL || xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
+        return parent::publish(id, msg);
+
+      /* mutex cannot be taken in interrupt */
+      if (__get_IPSR() != 0)
         return -1;
 
-      /* recursive: parent publishes a log from inside when the message is too large */
+      /* re-entered by the task which already holds the mutex */
+      const osThreadId self = osThreadGetId();
+      if (publishing_task_ == self)
+        return parent::publish(id, msg);
+
+      if (osMutexWait(*mutex, osWaitForever) != osOK)
+        return -1;
+      publishing_task_ = self;
+
       const int result = parent::publish(id, msg);
-      osRecursiveMutexRelease(publication_mutex_);
+
+      publishing_task_ = nullptr;
+      osMutexRelease(*mutex);
       return result;
 #else
       return parent::publish(id, msg);

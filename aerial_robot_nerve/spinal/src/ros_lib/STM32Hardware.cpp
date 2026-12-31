@@ -216,8 +216,8 @@ void STM32Hardware::write(uint8_t * new_data, uint16_t new_size)
 #if SUPPORT_RTOS
   if (rtos_mode_)
     {
-      /* mutex to avoid access from task with higher priority to call "write" or "publish" */
-      if(tx_mutex_ != NULL) osMutexWait(*tx_mutex_, osWaitForever);
+      /* The TX mutex is already held by NodeHandleStm_::publish(), which calls this function
+         through NodeHandle_::publish(). It also excludes "publish" of the TX task. */
 
       /* if subscript comes around and get to one in progress_, skip */
       uint8_t packet_num = new_size / TX_BUFFER_WIDTH + (new_size % TX_BUFFER_WIDTH > 0?1:0);
@@ -254,9 +254,6 @@ void STM32Hardware::write(uint8_t * new_data, uint16_t new_size)
               uart_tx_subscript_to_add_ %= TX_BUFFER_SIZE;
             }
         }
-
-      if(tx_mutex_ != NULL) osMutexRelease(*tx_mutex_);
-
     }
 #endif
 

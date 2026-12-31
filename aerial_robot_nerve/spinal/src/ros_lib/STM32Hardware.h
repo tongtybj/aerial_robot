@@ -183,6 +183,8 @@ public:
 
 #if SUPPORT_RTOS
   void init(UART_HandleTypeDef* huart, osMutexId* mutex, osSemaphoreId  *semaphore);
+  /* mutex which guards the TX ring buffer; NULL if it is not available */
+  osMutexId* getTxMutex() { return rtos_mode_ ? tx_mutex_ : NULL; }
   
 #endif
 
